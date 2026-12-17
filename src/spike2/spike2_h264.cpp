@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <thread>
 
 // ----------------------------------------------------------------------------------------------------
 // what every decoder shares: the pictures out, and their buffers
@@ -623,6 +625,27 @@ const av_system &av()
 	return s;
 }
 
+// FFmpeg's decoding threads. On Linux, frame threads: the decoder works on the next pictures on
+// threads of its own, beside the emulator's thread, which with one thread decoded every picture
+// itself and fell behind on clips heavy with video (Godzilla, TMNT, Jaws), the sound running dry.
+// SPIKE2_H264_THREADS=1 to 16 sets the count (1: as before); macOS keeps one unless set
+int decoding_threads()
+{
+	static const int n = [] {
+		if (const char *v = std::getenv("SPIKE2_H264_THREADS")) {
+			const int t = std::atoi(v);
+			if (t >= 1 && t <= 16) return t;
+		}
+#if defined(__APPLE__)
+		return 1;
+#else
+		const unsigned cores = std::thread::hardware_concurrency();
+		return cores >= 2 ? int(std::min(cores, 4u)) : 1;
+#endif
+	}();
+	return n;
+}
+
 class av_decoder final : public spike2_h264
 {
 public:
@@ -645,10 +668,13 @@ public:
 		m_pkt = a.packet_alloc();
 		m_frame = a.frame_alloc();
 		if (!m_ctx || !m_pkt || !m_frame) return false;
-		// one thread: pictures in step with what is fed (frame threads hold some back)
-		a.opt_set(m_ctx, "threads", "1", 0);
+		// frame threads (decoding_threads()): pictures come out a few samples after they are fed,
+		// which decode_next() allows for (it feeds until one comes out, and flushes at the end), and
+		// FFmpeg does not use them with low_delay set; one thread: each picture out as it is fed
+		const int threads = decoding_threads();
+		a.opt_set(m_ctx, "threads", std::to_string(threads).c_str(), 0);
 		// Baseline: each picture out as soon as it is decoded
-		if (low_delay) a.opt_set(m_ctx, "flags", "+low_delay", 0);
+		if (low_delay && threads == 1) a.opt_set(m_ctx, "flags", "+low_delay", 0);
 		return a.open2(m_ctx, a.codec, nullptr) >= 0;
 	}
 
@@ -744,6 +770,7 @@ private:
 bool system_available(std::string &what)
 {
 	what = av().what;
+	if (av().ok) what += ", " + std::to_string(decoding_threads()) + (decoding_threads() == 1 ? " thread" : " threads");
 	return av().ok;
 }
 
